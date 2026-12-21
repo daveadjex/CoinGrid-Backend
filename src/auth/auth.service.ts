@@ -1,0 +1,122 @@
+import {
+  ConflictException,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import * as bcrypt from 'bcrypt';
+import { randomUUID } from 'crypto';
+import { DatabaseService } from '../database/database.service.js';
+import { LoginDto, RegisterDto } from './dto/auth.dto.js';
+
+@Injectable()
+export class AuthService {
+  constructor(
+    private readonly db: DatabaseService,
+    private readonly jwtService: JwtService,
+  ) {}
+
+  async register(dto: RegisterDto) {
+    const client = await this.db.getClient();
+    const email = dto.email.toLowerCase().trim();
+    const currency = dto.defaultCurrency || 'GHS';
+
+    try {
+      await client.query('BEGIN');
+
+      const existing = await client.query(
+        'SELECT id FROM users WHERE email = $1 OR ($2::text IS NOT NULL AND phone = $2)',
+        [email, dto.phone || null],
+      );
+      if (existing.rows.length > 0) {
+        throw new ConflictException('Email or phone number is already registered');
+      }
+
+      const passwordHash = await bcrypt.hash(dto.password, 12);
+
+      const userRes = await client.query(
+        `INSERT INTO users (email, phone, full_name, password_hash, default_currency)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, email, phone, full_name, default_currency, created_at`,
+        [email, dto.phone || null, dto.fullName.trim(), passwordHash, currency],
+      );
+      const user = userRes.rows[0];
+
+      // Seed starter wallets for instant onboarding
+      const starterWallets = [
+        { name: 'Mobile Money', type: 'momo', provider: 'MoMo', color: '#FFCC00' },
+        { name: 'Cash Wallet', type: 'cash', provider: 'Cash', color: '#00B853' },
+      ];
+
+      for (const w of starterWallets) {
+        await client.query(
+          `INSERT INTO wallets (id, user_id, name, type, provider, currency, balance_minor, color_hex)
+           VALUES ($1, $2, $3, $4, $5, $6, 0, $7)`,
+          [randomUUID(), user.id, w.name, w.type, w.provider, currency, w.color],
+        );
+      }
+
+      // Seed starter categories (Personal + Hustle)
+      const starterCategories = [
+        { name: 'Salary & Wages', type: 'income', scope: 'personal', icon: 'briefcase' },
+        { name: 'Hustle & Sales', type: 'income', scope: 'business', icon: 'store' },
+        { name: 'Food & Dining', type: 'expense', scope: 'personal', icon: 'utensils' },
+        { name: 'Transport', type: 'expense', scope: 'personal', icon: 'car' },
+        { name: 'Airtime & Data', type: 'expense', scope: 'personal', icon: 'wifi' },
+        { name: 'Bills & Utilities', type: 'expense', scope: 'personal', icon: 'zap' },
+        { name: 'Inventory & Stock', type: 'expense', scope: 'business', icon: 'package' },
+      ];
+
+      for (const c of starterCategories) {
+        await client.query(
+          `INSERT INTO categories (id, user_id, name, type, scope, icon_name)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [randomUUID(), user.id, c.name, c.type, c.scope, c.icon],
+        );
+      }
+
+      await client.query('COMMIT');
+
+      const token = this.jwtService.sign({ sub: user.id, email: user.email });
+      return { accessToken: token, user };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async login(dto: LoginDto) {
+    const email = dto.email.toLowerCase().trim();
+    const res = await this.db.query(
+      `SELECT id, email, phone, full_name, password_hash, default_currency
+       FROM users WHERE email = $1`,
+      [email],
+    );
+
+    const user = res.rows[0];
+    if (!user) {
+      throw new UnauthorizedException('Invalid email or password');
+    }
+
+    const isValid = await bcrypt.compare(dto.password, user.password_hash);
+    if (!isValid) {
+      throw new UnauthorizedException('Invalid email or password');
+    }
+
+    const token = this.jwtService.sign({ sub: user.id, email: user.email });
+    const { password_hash, ...safeUser } = user;
+
+    return { accessToken: token, user: safeUser };
+  }
+
+  async getProfile(userId: string) {
+    const res = await this.db.query(
+      `SELECT id, email, phone, full_name, default_currency, created_at
+       FROM users WHERE id = $1`,
+      [userId],
+    );
+    return res.rows[0];
+  }
+}
