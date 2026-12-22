@@ -7,7 +7,11 @@ import { JwtStrategy } from './auth/jwt.strategy.js';
 import { DatabaseService } from './database/database.service.js';
 import { SyncController } from './sync/sync.controller.js';
 import { SyncService } from './sync/sync.service.js';
+import { SusuService } from './susu/susu.service.js';
+import { PaymentsService } from './payments/payments.service.js';
 import { AppController } from './app.controller.js';
+import { PaymentsController } from './payments/payments.controller.js';
+import { SusuController } from './susu/susu.controller.js';
 
 @Module({
   imports: [
@@ -19,7 +23,19 @@ import { AppController } from './app.controller.js';
       },
     }),
   ],
-  controllers: [AuthController, SyncController, AppController],
-  providers: [DatabaseService, AuthService, JwtStrategy, SyncService],
+  controllers: [
+    AppController,
+    AuthController,
+    SyncController,
+    SusuController,
+    PaymentsController,
+  ],
+  providers: [DatabaseService,
+    AuthService,
+    JwtStrategy,
+    SyncService,
+    SusuService,
+    PaymentsService,
+  ],
 })
 export class AppModule {}

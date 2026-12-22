@@ -1,0 +1,433 @@
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { randomBytes } from 'crypto';
+import { DatabaseService } from '../database/database.service.js';
+
+export interface CreateCircleDto {
+  name: string;
+  poolType: 'susu' | 'welfare' | 'personal_vault';
+  visibility: 'public' | 'private';
+  contributionMinor: number;
+  durationInterval: string;
+  laws: string;
+}
+
+export interface UpdateCircleRulesDto {
+  name?: string;
+  contributionMinor?: number;
+  laws?: string;
+}
+
+@Injectable()
+export class SusuService {
+  constructor(private readonly db: DatabaseService) {}
+
+  private computeNextRelease(interval: string): Date {
+    const d = new Date();
+    const addMonthsClamped = (months: number) => {
+      const targetMonth = d.getMonth() + months;
+      const day = d.getDate();
+      d.setDate(1);
+      d.setMonth(targetMonth);
+      const lastDayOfMonth = new Date(
+        d.getFullYear(),
+        d.getMonth() + 1,
+        0,
+      ).getDate();
+      d.setDate(Math.min(day, lastDayOfMonth));
+    };
+
+    switch (interval) {
+      case 'weekly':
+        d.setDate(d.getDate() + 7);
+        break;
+      case '2_months':
+        addMonthsClamped(2);
+        break;
+      case '3_months':
+        addMonthsClamped(3);
+        break;
+      case '6_months':
+        addMonthsClamped(6);
+        break;
+      case 'monthly':
+      default:
+        addMonthsClamped(1);
+        break;
+    }
+    return d;
+  }
+
+  // 1. CREATE SUSU / WELFARE / LOCKED VAULT (Creator becomes Susu Master)
+  async createCircle(masterUserId: string, dto: CreateCircleDto) {
+    if (!Number.isFinite(dto.contributionMinor) || dto.contributionMinor <= 0) {
+      throw new BadRequestException('Contribution amount must be greater than zero');
+    }
+
+    const inviteCode = 'CG-' + randomBytes(3).toString('hex').toUpperCase();
+    const nextRelease = this.computeNextRelease(dto.durationInterval);
+
+    const client = await this.db.getClient();
+    try {
+      await client.query('BEGIN');
+      const res = await client.query(
+        `INSERT INTO susu_circles
+         (master_user_id, name, pool_type, visibility, invite_code, contribution_minor, duration_interval, laws, next_release_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         RETURNING *`,
+        [
+          masterUserId,
+          dto.name.trim(),
+          dto.poolType,
+          dto.visibility,
+          inviteCode,
+          Math.trunc(dto.contributionMinor),
+          dto.durationInterval,
+          dto.laws,
+          nextRelease.toISOString(),
+        ],
+      );
+      const circle = res.rows[0];
+
+      // Susu Master automatically takes Payout Slot #1
+      await client.query(
+        `INSERT INTO susu_members (circle_id, user_id, payout_order)
+         VALUES ($1, $2, 1)`,
+        [circle.id, masterUserId],
+      );
+
+      await client.query('COMMIT');
+      return circle;
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+
+  // 2. INVITE BY @HANDLE OR JOIN VIA INVITE LINK/CODE
+  async addMemberByHandleOrCode(
+    circleId: string,
+    requesterId: string,
+    targetHandleOrUserId: string,
+    isInviteCodeJoin = false,
+    inviteCode?: string,
+  ) {
+    const circleRes = await this.db.query(
+      `SELECT * FROM susu_circles WHERE id = $1 AND status != 'deleted'`,
+      [circleId],
+    );
+    const circle = circleRes.rows[0];
+    if (!circle) throw new NotFoundException('Susu circle not found');
+
+    if (isInviteCodeJoin) {
+      if (!inviteCode || inviteCode.trim().toUpperCase() !== circle.invite_code) {
+        throw new ForbiddenException('Invalid or missing invite code');
+      }
+    } else if (circle.master_user_id !== requesterId) {
+      throw new ForbiddenException('Only the Susu Master can invite members directly');
+    }
+
+    let userIdToAdd = targetHandleOrUserId.trim();
+    if (userIdToAdd.startsWith('@')) {
+      const uRes = await this.db.query(
+        `SELECT id FROM users WHERE LOWER(handle) = $1`,
+        [userIdToAdd.toLowerCase()],
+      );
+      if (!uRes.rows[0]) throw new NotFoundException('User @handle not found');
+      userIdToAdd = uRes.rows[0].id;
+    }
+
+    const countRes = await this.db.query(
+      `SELECT COALESCE(MAX(payout_order), 0) AS max_order
+       FROM susu_members
+       WHERE circle_id = $1`,
+      [circleId],
+    );
+    const nextOrder = Number(countRes.rows[0].max_order) + 1;
+
+    const inserted = await this.db.query(
+      `INSERT INTO susu_members (circle_id, user_id, payout_order)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (circle_id, user_id) DO NOTHING
+       RETURNING payout_order`,
+      [circleId, userIdToAdd, nextOrder],
+    );
+
+    const alreadyMember = inserted.rowCount === 0;
+    return {
+      joined: true,
+      alreadyMember,
+      payoutOrder: alreadyMember ? null : inserted.rows[0].payout_order,
+    };
+  }
+
+  // 3. EDIT RULES (ONLY ALLOWED WHEN ALL MEMBERS HAVE BENEFITED EQUALLY)
+  async updateRulesByMaster(
+    circleId: string,
+    masterUserId: string,
+    dto: UpdateCircleRulesDto,
+  ) {
+    if (
+      dto.contributionMinor !== undefined &&
+      (!Number.isFinite(dto.contributionMinor) || dto.contributionMinor <= 0)
+    ) {
+      throw new BadRequestException('Contribution amount must be greater than zero');
+    }
+
+    const circleRes = await this.db.query(
+      `SELECT * FROM susu_circles WHERE id = $1`,
+      [circleId],
+    );
+    const circle = circleRes.rows[0];
+    if (!circle) throw new NotFoundException('Susu not found');
+    if (circle.master_user_id !== masterUserId) {
+      throw new ForbiddenException('Only the Susu Master can edit rules');
+    }
+
+    const stats = await this.db.query(
+      `SELECT
+         COUNT(*) FILTER (WHERE has_received_this_round = TRUE) AS paid_count,
+         COUNT(*) AS total_count
+       FROM susu_members
+       WHERE circle_id = $1`,
+      [circleId],
+    );
+    const paidCount = Number(stats.rows[0].paid_count);
+    const totalCount = Number(stats.rows[0].total_count);
+
+    if (paidCount > 0 && paidCount < totalCount) {
+      throw new BadRequestException(
+        'Rules, amount, and name are locked until every member has received their payout for this round.',
+      );
+    }
+
+    const updated = await this.db.query(
+      `UPDATE susu_circles
+       SET name = COALESCE($1, name),
+           contribution_minor = COALESCE($2, contribution_minor),
+           laws = COALESCE($3, laws),
+           updated_at = NOW()
+       WHERE id = $4
+       RETURNING *`,
+      [
+        dto.name?.trim() ?? null,
+        dto.contributionMinor !== undefined
+          ? Math.trunc(dto.contributionMinor)
+          : null,
+        dto.laws ?? null,
+        circleId,
+      ],
+    );
+    return updated.rows[0];
+  }
+
+  // 4. RELEASE TURN PAYOUT WITH AUTOMATIC NEXT-ROUND DEDUCTION
+  async releaseTurnPayout(circleId: string, masterUserId: string) {
+    const client = await this.db.getClient();
+    try {
+      await client.query('BEGIN');
+
+      const cRes = await client.query(
+        `SELECT * FROM susu_circles WHERE id = $1 FOR UPDATE`,
+        [circleId],
+      );
+      const circle = cRes.rows[0];
+      if (!circle) throw new NotFoundException('Circle not found');
+      if (circle.master_user_id !== masterUserId) {
+        throw new ForbiddenException('Only the Susu Master can trigger turn release');
+      }
+      if (circle.status !== 'active') {
+        throw new BadRequestException('Susu is currently closed/paused');
+      }
+      if (new Date() < new Date(circle.next_release_at)) {
+        throw new BadRequestException(
+          'Vault is time-locked until the scheduled release date',
+        );
+      }
+
+      const mRes = await client.query(
+        `SELECT * FROM susu_members
+         WHERE circle_id = $1 AND has_received_this_round = FALSE
+         ORDER BY payout_order ASC
+         LIMIT 1
+         FOR UPDATE`,
+        [circleId],
+      );
+      const beneficiary = mRes.rows[0];
+      if (!beneficiary) {
+        throw new BadRequestException(
+          'All members have received their payout! Ready to start a new round or close.',
+        );
+      }
+
+      const vaultTotal = BigInt(circle.vault_balance_minor);
+      const nextTurnHold = BigInt(circle.contribution_minor);
+
+      if (vaultTotal <= nextTurnHold) {
+        throw new BadRequestException(
+          'Insufficient vault balance for payout + next round hold',
+        );
+      }
+
+      const netPayoutToBeneficiary = vaultTotal - nextTurnHold;
+      const nextRelease = this.computeNextRelease(circle.duration_interval);
+
+      await client.query(
+        `UPDATE susu_members
+         SET has_received_this_round = TRUE,
+             next_turn_prepaid_minor = next_turn_prepaid_minor + $1
+         WHERE id = $2`,
+        [nextTurnHold.toString(), beneficiary.id],
+      );
+
+      await client.query(
+        `UPDATE susu_circles
+         SET vault_balance_minor = $1,
+             next_release_at = $2,
+             updated_at = NOW()
+         WHERE id = $3`,
+        [nextTurnHold.toString(), nextRelease.toISOString(), circleId],
+      );
+
+      await client.query('COMMIT');
+      return {
+        beneficiaryUserId: beneficiary.user_id,
+        grossVaultMinor: vaultTotal.toString(),
+        autoDeductedNextRoundMinor: nextTurnHold.toString(),
+        netReleasedMinor: netPayoutToBeneficiary.toString(),
+        nextReleaseAt: nextRelease,
+      };
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+
+  // 5. EMERGENCY EARLY WITHDRAWAL (CHARGES PENALTY FEE TO COINGRID)
+  async emergencyEarlyWithdraw(
+    circleId: string,
+    userId: string,
+    amountMinor: number,
+  ) {
+    if (!Number.isFinite(amountMinor) || amountMinor <= 0) {
+      throw new BadRequestException('Withdrawal amount must be greater than zero');
+    }
+
+    const client = await this.db.getClient();
+    try {
+      await client.query('BEGIN');
+
+      const cRes = await client.query(
+        `SELECT * FROM susu_circles WHERE id = $1 FOR UPDATE`,
+        [circleId],
+      );
+      const circle = cRes.rows[0];
+      if (!circle) throw new NotFoundException('Vault not found');
+
+      if (
+        circle.pool_type !== 'personal_vault' &&
+        circle.master_user_id !== userId
+      ) {
+        throw new ForbiddenException(
+          'Only the Susu Master can authorize emergency group breaks',
+        );
+      }
+
+      const reqAmount = BigInt(Math.trunc(amountMinor));
+      const currentVault = BigInt(circle.vault_balance_minor);
+      if (reqAmount > currentVault) {
+        throw new BadRequestException(
+          'Requested amount exceeds locked vault balance',
+        );
+      }
+
+      const isEarly = new Date() < new Date(circle.next_release_at);
+      const feeBps = BigInt(circle.early_exit_fee_bps ?? 0);
+      const feeMinor = isEarly ? (reqAmount * feeBps) / 10000n : 0n;
+      const netAmount = reqAmount - feeMinor;
+
+      await client.query(
+        `UPDATE susu_circles
+         SET vault_balance_minor = vault_balance_minor - $1,
+             updated_at = NOW()
+         WHERE id = $2`,
+        [reqAmount.toString(), circleId],
+      );
+
+      if (feeMinor > 0n) {
+        await client.query(
+          `INSERT INTO platform_fees (circle_id, user_id, reason, fee_minor)
+           VALUES ($1, $2, 'EMERGENCY_EARLY_BREAK', $3)`,
+          [circleId, userId, feeMinor.toString()],
+        );
+      }
+
+      await client.query('COMMIT');
+      return {
+        requestedMinor: reqAmount.toString(),
+        earlyBreakFeeMinor: feeMinor.toString(),
+        netReleasedMinor: netAmount.toString(),
+      };
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+
+  // 6. CLOSE (PAUSE / REOPEN) OR DELETE SUSU (ONLY WHEN SETTLED)
+  async setCircleStatus(
+    circleId: string,
+    masterUserId: string,
+    action: 'closed' | 'active' | 'deleted',
+  ) {
+    const cRes = await this.db.query(
+      `SELECT * FROM susu_circles WHERE id = $1`,
+      [circleId],
+    );
+    const circle = cRes.rows[0];
+    if (!circle) throw new NotFoundException('Susu not found');
+    if (circle.master_user_id !== masterUserId) {
+      throw new ForbiddenException(
+        'Only the Susu Master can close, reopen, or delete',
+      );
+    }
+    if (action === 'deleted' && BigInt(circle.vault_balance_minor) > 0n) {
+      throw new BadRequestException(
+        'Cannot delete a Susu while money is still inside the vault. Disburse or settle first.',
+      );
+    }
+    const updated = await this.db.query(
+      `UPDATE susu_circles
+       SET status = $1, updated_at = NOW()
+       WHERE id = $2
+       RETURNING *`,
+      [action, circleId],
+    );
+    return updated.rows[0];
+  }
+
+  // 7. DISCOVER PUBLIC SUSU CIRCLES
+  async listPublicCircles() {
+    const res = await this.db.query(
+      `SELECT c.*,
+              u.full_name AS master_name,
+              u.handle AS master_handle,
+              (SELECT COUNT(*) FROM susu_members m WHERE m.circle_id = c.id) AS member_count
+       FROM susu_circles c
+       JOIN users u ON u.id = c.master_user_id
+       WHERE c.visibility = 'public' AND c.status = 'active'
+       ORDER BY c.created_at DESC`,
+    );
+    return res.rows;
+  }
+}
