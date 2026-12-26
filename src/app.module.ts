@@ -12,6 +12,8 @@ import { PaymentsService } from './payments/payments.service.js';
 import { AppController } from './app.controller.js';
 import { PaymentsController } from './payments/payments.controller.js';
 import { SusuController } from './susu/susu.controller.js';
+import { WalletsController } from './wallets/wallets.controller.js';
+import { WalletsService } from './wallets/wallets.service.js';
 
 @Module({
   imports: [
@@ -29,6 +31,7 @@ import { SusuController } from './susu/susu.controller.js';
     SyncController,
     SusuController,
     PaymentsController,
+    WalletsController,
   ],
   providers: [DatabaseService,
     AuthService,
@@ -36,6 +39,7 @@ import { SusuController } from './susu/susu.controller.js';
     SyncService,
     SusuService,
     PaymentsService,
+    WalletsService,
   ],
 })
 export class AppModule {}

@@ -19,6 +19,10 @@ export class RegisterDto {
   @IsOptional()
   @IsString()
   defaultCurrency?: string;
+
+  @IsOptional() 
+  @IsString() 
+  handle?: string;
 }
 
 export class LoginDto {
