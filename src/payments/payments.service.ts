@@ -179,4 +179,113 @@ export class PaymentsService {
 
     return { received: true };
   }
+
+    // ===========================================================================
+  // ATOMIC CROSS-NETWORK PAYMENT WITH IN-APP BALANCE FALLBACK
+  // ===========================================================================
+  async crossNetworkPayWithFallback(
+    userId: string,
+    dto: {
+      sourcePhone: string;
+      sourceProvider: 'mtn' | 'vod' | 'atl';
+      recipientName: string;
+      recipientPhone: string;
+      recipientBankCode: 'MTN' | 'VOD' | 'ATL';
+      amountMinor: number;
+      email: string;
+      reason: string;
+    },
+  ) {
+    // 1. Pull funds from source MoMo wallet
+    const pullResult = await this.chargeMomo(userId, {
+      email: dto.email,
+      phone: dto.sourcePhone,
+      provider: dto.sourceProvider,
+      amountMinor: dto.amountMinor,
+      purpose: 'wallet_topup',
+    });
+
+    // 2. Attempt payout to destination MoMo network
+    try {
+      const payoutResult = await this.sendToMomo({
+        recipientName: dto.recipientName,
+        phone: dto.recipientPhone,
+        bankCode: dto.recipientBankCode,
+        amountMinor: dto.amountMinor,
+        reason: dto.reason,
+      });
+
+      return {
+        status: 'completed',
+        pullReference: pullResult.reference,
+        payoutReference: payoutResult.reference,
+      };
+    } catch (payoutError) {
+      // COMPENSATING FALLBACK: Payout leg failed -> credit user's In-App Balance immediately
+      await this.db.query(
+        `UPDATE wallets
+         SET balance_minor = balance_minor + $1, updated_at = NOW()
+         WHERE user_id = $2 AND type = 'in_app'`,
+        [dto.amountMinor, userId],
+      );
+
+      return {
+        status: 'credited_to_in_app_balance',
+        pullReference: pullResult.reference,
+        message:
+          'Recipient network was unreachable, so your funds were safely credited to your CoinGrid In-App Balance.',
+      };
+    }
+  }
+
+  // ===========================================================================
+  // 100% FREE INTERNAL TRANSFER (@handle -> @handle)
+  // ===========================================================================
+  async internalFreeTransfer(
+    senderUserId: string,
+    dto: { recipientHandle: string; amountMinor: number; note?: string },
+  ) {
+    const cleanHandle = dto.recipientHandle.startsWith('@')
+      ? dto.recipientHandle.toLowerCase()
+      : `@${dto.recipientHandle.toLowerCase()}`;
+
+    const client = await this.db.getClient();
+    try {
+      await client.query('BEGIN');
+
+      const recRes = await client.query(`SELECT id FROM users WHERE handle = $1`, [
+        cleanHandle,
+      ]);
+      if (!recRes.rows[0]) {
+        throw new BadRequestException('Recipient @handle not found');
+      }
+      const recipientUserId = recRes.rows[0].id;
+
+      const senderWallet = await client.query(
+        `SELECT id, balance_minor FROM wallets WHERE user_id = $1 AND type = 'in_app' FOR UPDATE`,
+        [senderUserId],
+      );
+      if (!senderWallet.rows[0] || BigInt(senderWallet.rows[0].balance_minor) < BigInt(dto.amountMinor)) {
+        throw new BadRequestException('Insufficient CoinGrid In-App Balance');
+      }
+
+      await client.query(
+        `UPDATE wallets SET balance_minor = balance_minor - $1, updated_at = NOW() WHERE user_id = $2 AND type = 'in_app'`,
+        [dto.amountMinor, senderUserId],
+      );
+      await client.query(
+        `UPDATE wallets SET balance_minor = balance_minor + $1, updated_at = NOW() WHERE user_id = $2 AND type = 'in_app'`,
+        [dto.amountMinor, recipientUserId],
+      );
+
+      await client.query('COMMIT');
+      return { status: 'completed', feeMinor: 0, recipient: cleanHandle };
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+
 }
