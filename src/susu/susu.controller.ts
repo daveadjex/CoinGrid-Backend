@@ -90,4 +90,13 @@ export class SusuController {
   ) {
     return this.susuService.setCircleStatus(id, req.user.userId, body.status);
   }
+
+  @Post('match-contacts') 
+  matchContacts(
+    @Body() body: { 
+      phones: string[] 
+    }
+  ) { 
+    return this.susuService.matchPhoneContacts(body.phones); 
+  }
 }

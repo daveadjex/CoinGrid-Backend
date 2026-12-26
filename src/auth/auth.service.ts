@@ -20,41 +20,43 @@ export class AuthService {
     const client = await this.db.getClient();
     const email = dto.email.toLowerCase().trim();
     const currency = dto.defaultCurrency || 'GHS';
+        const rawHandle = dto.handle?.trim().toLowerCase();
+    const handle = rawHandle
+      ? (rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`)
+      : null;
 
     try {
       await client.query('BEGIN');
 
       const existing = await client.query(
-        'SELECT id FROM users WHERE email = $1 OR ($2::text IS NOT NULL AND phone = $2)',
-        [email, dto.phone || null],
+        `SELECT id FROM users
+         WHERE email = $1
+            OR ($2::text IS NOT NULL AND phone = $2)
+            OR ($3::text IS NOT NULL AND handle = $3)`,
+        [email, dto.phone || null, handle],
       );
       if (existing.rows.length > 0) {
-        throw new ConflictException('Email or phone number is already registered');
+        throw new ConflictException('Email, phone, or @handle is already registered');
       }
+
 
       const passwordHash = await bcrypt.hash(dto.password, 12);
 
       const userRes = await client.query(
-        `INSERT INTO users (email, phone, full_name, password_hash, default_currency)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, email, phone, full_name, default_currency, created_at`,
-        [email, dto.phone || null, dto.fullName.trim(), passwordHash, currency],
+        `INSERT INTO users (email, phone, full_name, handle, password_hash, default_currency)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, email, phone, full_name, handle, default_currency, created_at`,
+        [email, dto.phone || null, dto.fullName.trim(), handle, passwordHash, currency],
       );
       const user = userRes.rows[0];
 
-      // Seed starter wallets for instant onboarding
-      const starterWallets = [
-        { name: 'Mobile Money', type: 'momo', provider: 'MoMo', color: '#FFCC00' },
-        { name: 'Cash Wallet', type: 'cash', provider: 'Cash', color: '#00B853' },
-      ];
+      // Create ONLY the user's central CoinGrid In-App Balance wallet (zero fake MoMo wallets)
+      await client.query(
+        `INSERT INTO wallets (id, user_id, name, type, provider, currency, balance_minor, color_hex)
+         VALUES ($1, $2, 'CoinGrid Balance', 'in_app', 'CoinGrid', $3, 0, '#00B853')`,
+        [randomUUID(), user.id, currency],
+      );
 
-      for (const w of starterWallets) {
-        await client.query(
-          `INSERT INTO wallets (id, user_id, name, type, provider, currency, balance_minor, color_hex)
-           VALUES ($1, $2, $3, $4, $5, $6, 0, $7)`,
-          [randomUUID(), user.id, w.name, w.type, w.provider, currency, w.color],
-        );
-      }
 
       // Seed starter categories (Personal + Hustle)
       const starterCategories = [

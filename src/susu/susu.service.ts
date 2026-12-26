@@ -601,4 +601,30 @@ export class SusuService {
     return res.rows;
   }
 
+    // Add inside SusuService (src/susu/susu.service.ts):
+  async matchPhoneContacts(rawPhones: string[]) {
+    // Normalize Ghana numbers to last 9 digits (e.g. 241234567) for accurate matching
+    const normalized = Array.from(
+      new Set(
+        (rawPhones || [])
+          .map((p) => p.replace(/\D/g, ''))
+          .filter((d) => d.length >= 9)
+          .map((d) => d.slice(-9)),
+      ),
+    );
+
+    if (normalized.length === 0) return [];
+
+    const res = await this.db.query(
+      `SELECT id, handle, RIGHT(REGEXP_REPLACE(phone, '\\D', '', 'g'), 9) AS last9
+       FROM users
+       WHERE phone IS NOT NULL
+         AND handle IS NOT NULL
+         AND RIGHT(REGEXP_REPLACE(phone, '\\D', '', 'g'), 9) = ANY($1::text[])`,
+      [normalized],
+    );
+
+    return res.rows; // Returns ONLY { id, handle, last9 }
+  }
+
 }
