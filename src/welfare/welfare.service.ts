@@ -230,4 +230,37 @@ export class WelfareService {
       bankCode,
     };
   }
+
+    async getWelfareDetails(poolId: string) {
+    const cRes = await this.db.query(`SELECT * FROM susu_circles WHERE id = $1`, [poolId]);
+    const pool = cRes.rows[0];
+    if (!pool) throw new NotFoundException('Welfare pool not found');
+
+    const trusteesRes = await this.db.query(
+      `SELECT wt.user_id, u.full_name, u.handle
+       FROM welfare_trustees wt
+       JOIN users u ON u.id = wt.user_id
+       WHERE wt.circle_id = $1`,
+      [poolId],
+    );
+
+    const withdrawalsRes = await this.db.query(
+      `SELECT w.*,
+              u.full_name AS requester_name,
+              (SELECT COUNT(*)::int FROM welfare_approvals wa
+               WHERE wa.withdrawal_id = w.id AND wa.decision = 'approved') AS approvals_count
+       FROM welfare_withdrawals w
+       JOIN users u ON u.id = w.requested_by
+       WHERE w.circle_id = $1
+       ORDER BY w.created_at DESC`,
+      [poolId],
+    );
+
+    return {
+      ...pool,
+      trustees: trusteesRes.rows,
+      withdrawals: withdrawalsRes.rows,
+    };
+  }
+
 }

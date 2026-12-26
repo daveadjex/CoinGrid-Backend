@@ -416,18 +416,189 @@ export class SusuService {
     return updated.rows[0];
   }
 
-  // 7. DISCOVER PUBLIC SUSU CIRCLES
-  async listPublicCircles() {
+  async listMyCircles(userId: string) {
     const res = await this.db.query(
       `SELECT c.*,
-              u.full_name AS master_name,
               u.handle AS master_handle,
-              (SELECT COUNT(*) FROM susu_members m WHERE m.circle_id = c.id) AS member_count
+              (c.master_user_id = $1) AS is_master,
+              (SELECT COUNT(*)::int FROM susu_members m WHERE m.circle_id = c.id) AS member_count,
+              (SELECT COUNT(*)::int FROM susu_members m WHERE m.circle_id = c.id AND m.has_received_this_round = TRUE) AS cycles_completed
        FROM susu_circles c
        JOIN users u ON u.id = c.master_user_id
-       WHERE c.visibility = 'public' AND c.status = 'active'
+       JOIN susu_members me ON me.circle_id = c.id AND me.user_id = $1
+       WHERE c.status != 'deleted'
        ORDER BY c.created_at DESC`,
+      [userId],
     );
     return res.rows;
   }
+
+  async inviteHandleToPrivateSusu(
+    circleId: string,
+    masterUserId: string,
+    targetHandle: string,
+  ) {
+    const circleRes = await this.db.query(
+      `SELECT * FROM susu_circles WHERE id = $1 AND status != 'deleted'`,
+      [circleId],
+    );
+    const circle = circleRes.rows[0];
+    if (!circle) throw new NotFoundException('Susu not found');
+    if (circle.master_user_id !== masterUserId) {
+      throw new ForbiddenException('Only the Susu Master can send invites');
+    }
+
+    const clean = targetHandle.startsWith('@')
+      ? targetHandle.toLowerCase()
+      : `@${targetHandle.toLowerCase()}`;
+    const uRes = await this.db.query(`SELECT id FROM users WHERE handle = $1`, [clean]);
+    if (!uRes.rows[0]) throw new NotFoundException('Member @handle not found');
+    const invitedUserId = uRes.rows[0].id;
+
+    await this.db.query(
+      `INSERT INTO susu_invites (circle_id, invited_user_id, invited_by_user_id, status)
+       VALUES ($1, $2, $3, 'pending')
+       ON CONFLICT (circle_id, invited_user_id)
+       DO UPDATE SET status = 'pending', created_at = NOW()`,
+      [circleId, invitedUserId, masterUserId],
+    );
+
+    return { invited: true, handle: clean };
+  }
+
+  // 4. ACCEPT PUBLIC JOIN OR PRIVATE INVITE
+  async joinCircle(circleId: string, userId: string) {
+    const client = await this.db.getClient();
+    try {
+      await client.query('BEGIN');
+      const countRes = await client.query(
+        `SELECT COALESCE(MAX(payout_order), 0)::int AS max_order
+         FROM susu_members WHERE circle_id = $1`,
+        [circleId],
+      );
+      const nextOrder = countRes.rows[0].max_order + 1;
+
+      await client.query(
+        `INSERT INTO susu_members (circle_id, user_id, payout_order)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (circle_id, user_id) DO NOTHING`,
+        [circleId, userId, nextOrder],
+      );
+
+      await client.query(
+        `UPDATE susu_invites SET status = 'accepted'
+         WHERE circle_id = $1 AND invited_user_id = $2`,
+        [circleId, userId],
+      );
+
+      await client.query('COMMIT');
+      return { joined: true, payoutOrder: nextOrder };
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getCircleDetails(circleId: string) {
+    const cRes = await this.db.query(
+      `SELECT c.*, u.full_name AS master_name, u.handle AS master_handle
+       FROM susu_circles c
+       JOIN users u ON u.id = c.master_user_id
+       WHERE c.id = $1 AND c.status != 'deleted'`,
+      [circleId],
+    );
+    const circle = cRes.rows[0];
+    if (!circle) throw new NotFoundException('Susu not found');
+
+    const membersRes = await this.db.query(
+      `SELECT m.id, m.user_id, m.payout_order,
+              m.has_received_this_round,
+              m.contributed_current_turn,
+              m.next_turn_prepaid_minor,
+              u.full_name, u.handle
+       FROM susu_members m
+       JOIN users u ON u.id = m.user_id
+       WHERE m.circle_id = $1
+       ORDER BY m.payout_order ASC`,
+      [circleId],
+    );
+
+    const members = membersRes.rows;
+    // First member in payout_order who has NOT yet received this round is the Next Beneficiary
+    const nextBeneficiary = members.find((m) => !m.has_received_this_round);
+
+    return {
+      ...circle,
+      memberCount: members.length,
+      cyclesCompleted: members.filter((m) => m.has_received_this_round).length,
+      nextBeneficiaryUserId: nextBeneficiary ? nextBeneficiary.user_id : null,
+      members,
+    };
+  }
+
+    // Add inside SusuService (src/susu/susu.service.ts):
+
+  async listRegisteredHandles(excludeUserId: string) {
+    const res = await this.db.query(
+      `SELECT id, handle
+       FROM users
+       WHERE handle IS NOT NULL AND id != $1
+       ORDER BY handle ASC`,
+      [excludeUserId],
+    );
+    return res.rows; // Returns ONLY { id, handle } for strict privacy!
+  }
+
+  async listUnifiedVaultFeed(userId: string) {
+    // Returns all Susu/Welfare the user belongs to PLUS public Susu circles they haven't joined yet
+    const res = await this.db.query(
+      `SELECT c.*,
+              u.handle AS master_handle,
+              EXISTS(
+                SELECT 1 FROM susu_members m
+                WHERE m.circle_id = c.id AND m.user_id = $1
+              ) AS is_member,
+              (c.master_user_id = $1) AS is_master,
+              (SELECT COUNT(*)::int FROM susu_members m WHERE m.circle_id = c.id) AS member_count,
+              (SELECT COUNT(*)::int FROM susu_members m WHERE m.circle_id = c.id AND m.has_received_this_round = TRUE) AS cycles_completed
+       FROM susu_circles c
+       JOIN users u ON u.id = c.master_user_id
+       WHERE c.status != 'deleted'
+         AND (
+           c.visibility = 'public'
+           OR EXISTS(SELECT 1 FROM susu_members m WHERE m.circle_id = c.id AND m.user_id = $1)
+         )
+       ORDER BY c.created_at DESC`,
+      [userId],
+    );
+    return res.rows;
+  }
+
+  async listExploreCircles(userId: string) {
+    const res = await this.db.query(
+      `SELECT c.*,
+              u.handle AS master_handle,
+              (SELECT COUNT(*)::int FROM susu_members m WHERE m.circle_id = c.id) AS member_count,
+              CASE
+                WHEN si.id IS NOT NULL THEN 'private_invite'
+                ELSE 'public_open'
+              END AS explore_reason
+       FROM susu_circles c
+       JOIN users u ON u.id = c.master_user_id
+       LEFT JOIN susu_invites si
+         ON si.circle_id = c.id AND si.invited_user_id = $1 AND si.status = 'pending'
+       WHERE c.status = 'active'
+         AND c.pool_type = 'susu'
+         AND NOT EXISTS (
+           SELECT 1 FROM susu_members m WHERE m.circle_id = c.id AND m.user_id = $1
+         )
+         AND (c.visibility = 'public' OR si.id IS NOT NULL)
+       ORDER BY si.created_at DESC NULLS LAST, c.created_at DESC`,
+      [userId],
+    );
+    return res.rows;
+  }
+
 }

@@ -17,8 +17,23 @@ export class SusuController {
   constructor(private readonly susuService: SusuService) {}
 
   @Get('public')
-  listPublic() {
-    return this.susuService.listPublicCircles();
+  listExplore(@Req() req: any) {
+    return this.susuService.listExploreCircles(req.user.userId);
+  }
+
+  @Get('mine')
+  listMine(@Req() req: any) {
+    return this.susuService.listMyCircles(req.user.userId);
+  }
+
+  @Get('handles')
+  getHandles(@Req() req: any) {
+    return this.susuService.listRegisteredHandles(req.user.userId);
+  }
+
+  @Get(':id')
+  getOne(@Param('id') id: string) {
+    return this.susuService.getCircleDetails(id);
   }
 
   @Post()
@@ -27,8 +42,21 @@ export class SusuController {
   }
 
   @Post(':id/invite')
-  invite(@Req() req: any, @Param('id') id: string, @Body() body: { handle: string }) {
-    return this.susuService.addMemberByHandleOrCode(id, req.user.userId, body.handle);
+  invite(
+    @Req() req: any,
+    @Param('id') id: string,
+    @Body() body: { handle: string },
+  ) {
+    return this.susuService.inviteHandleToPrivateSusu(
+      id,
+      req.user.userId,
+      body.handle,
+    );
+  }
+
+  @Post(':id/join')
+  join(@Req() req: any, @Param('id') id: string) {
+    return this.susuService.joinCircle(id, req.user.userId);
   }
 
   @Patch(':id/rules')
@@ -47,7 +75,11 @@ export class SusuController {
     @Param('id') id: string,
     @Body() body: { amountMinor: number },
   ) {
-    return this.susuService.emergencyEarlyWithdraw(id, req.user.userId, body.amountMinor);
+    return this.susuService.emergencyEarlyWithdraw(
+      id,
+      req.user.userId,
+      body.amountMinor,
+    );
   }
 
   @Patch(':id/status')
