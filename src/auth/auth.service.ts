@@ -121,4 +121,40 @@ export class AuthService {
     );
     return res.rows[0];
   }
+
+    async updateProfile(
+    userId: string,
+    dto: { fullName?: string; handle?: string; phone?: string },
+  ) {
+    let normalizedHandle: string | undefined;
+    if (dto.handle !== undefined && dto.handle.trim() !== '') {
+      const clean = dto.handle.trim().toLowerCase();
+      normalizedHandle = clean.startsWith('@') ? clean : `@${clean}`;
+
+      const conflict = await this.db.query(
+        `SELECT id FROM users WHERE handle = $1 AND id != $2`,
+        [normalizedHandle, userId],
+      );
+      if (conflict.rows.length > 0) {
+        throw new ConflictException('That @handle is already taken by another user');
+      }
+    }
+
+    const res = await this.db.query(
+      `UPDATE users
+       SET full_name = COALESCE($1, full_name),
+           handle = COALESCE($2, handle),
+           phone = COALESCE($3, phone)
+       WHERE id = $4
+       RETURNING id, email, phone, full_name, handle, default_currency, created_at`,
+      [
+        dto.fullName?.trim() || null,
+        normalizedHandle || null,
+        dto.phone?.trim() || null,
+        userId,
+      ],
+    );
+
+    return res.rows[0];
+  }
 }

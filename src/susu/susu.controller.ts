@@ -31,6 +31,14 @@ export class SusuController {
     return this.susuService.listRegisteredHandles(req.user.userId);
   }
 
+  @Get('notifications') 
+  getNotifications(
+    @Req() req: 
+    any
+  ) { 
+    return this.susuService.getUserNotifications(req.user.userId); 
+  }
+
   @Get(':id')
   getOne(@Param('id') id: string) {
     return this.susuService.getCircleDetails(id);

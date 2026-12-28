@@ -627,4 +627,96 @@ export class SusuService {
     return res.rows; // Returns ONLY { id, handle, last9 }
   }
 
+    // Add inside SusuService (src/susu/susu.service.ts):
+  async getUserNotifications(userId: string) {
+    const alerts: Array<{
+      id: string;
+      category: 'susu_invite' | 'trustee_sign' | 'susu_due' | 'susu_release';
+      title: string;
+      message: string;
+      targetId: string;
+      createdAt: string;
+    }> = [];
+
+    // 1. Pending Private Susu Invites
+    const invites = await this.db.query(
+      `SELECT si.id, si.created_at, c.id AS circle_id, c.name, c.contribution_minor, u.handle AS master_handle
+       FROM susu_invites si
+       JOIN susu_circles c ON c.id = si.circle_id
+       JOIN users u ON u.id = si.invited_by_user_id
+       WHERE si.invited_user_id = $1 AND si.status = 'pending' AND c.status = 'active'`,
+      [userId],
+    );
+    for (const inv of invites.rows) {
+      alerts.push({
+        id: `inv_${inv.id}`,
+        category: 'susu_invite',
+        title: `Private Susu Invite: ${inv.name}`,
+        message: `${inv.master_handle ?? 'Susu Master'} invited you to join (₵${(Number(inv.contribution_minor) / 100).toFixed(2)}/cycle). Open Vaults -> Explore to accept.`,
+        targetId: inv.circle_id,
+        createdAt: inv.created_at,
+      });
+    }
+
+    // 2. Welfare Withdrawals Awaiting This Trustee's Signature
+    const pendingSigns = await this.db.query(
+      `SELECT w.id, w.created_at, w.amount_minor, w.reason, c.id AS circle_id, c.name AS pool_name
+       FROM welfare_withdrawals w
+       JOIN susu_circles c ON c.id = w.circle_id
+       JOIN welfare_trustees wt ON wt.circle_id = c.id AND wt.user_id = $1
+       WHERE w.status = 'pending_trustees'
+         AND NOT EXISTS (
+           SELECT 1 FROM welfare_approvals wa
+           WHERE wa.withdrawal_id = w.id AND wa.trustee_user_id = $1
+         )`,
+      [userId],
+    );
+    for (const sig of pendingSigns.rows) {
+      alerts.push({
+        id: `sign_${sig.id}`,
+        category: 'trustee_sign',
+        title: `Trustee Validation Needed • ${sig.pool_name}`,
+        message: `₵${(Number(sig.amount_minor) / 100).toFixed(2)} requested for "${sig.reason}". Tap to review and sign.`,
+        targetId: sig.circle_id,
+        createdAt: sig.created_at,
+      });
+    }
+
+    // 3. Active Susu Reminders (Unpaid current cycle or Cycle Ready for Master Release)
+    const mySusu = await this.db.query(
+      `SELECT c.id, c.name, c.master_user_id, c.contribution_minor, c.next_release_at,
+              m.contributed_current_turn
+       FROM susu_circles c
+       JOIN susu_members m ON m.circle_id = c.id AND m.user_id = $1
+       WHERE c.status = 'active' AND c.pool_type = 'susu'`,
+      [userId],
+    );
+    const now = new Date();
+    for (const s of mySusu.rows) {
+      const releaseDate = new Date(s.next_release_at);
+      if (!s.contributed_current_turn) {
+        alerts.push({
+          id: `due_${s.id}`,
+          category: 'susu_due',
+          title: `Cycle Contribution Due • ${s.name}`,
+          message: `Your ₵${(Number(s.contribution_minor) / 100).toFixed(2)} contribution for the current cycle is pending before ${releaseDate.toDateString()}.`,
+          targetId: s.id,
+          createdAt: now.toISOString(),
+        });
+      }
+      if (s.master_user_id === userId && now >= releaseDate) {
+        alerts.push({
+          id: `rel_${s.id}`,
+          category: 'susu_release',
+          title: `Turn Payout Ready • ${s.name}`,
+          message: `Cycle end date reached! Open Susu Master controls to release payout with automatic next-round hold.`,
+          targetId: s.id,
+          createdAt: s.next_release_at,
+        });
+      }
+    }
+
+    return alerts;
+  }
+
 }
