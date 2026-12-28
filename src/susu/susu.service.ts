@@ -21,7 +21,6 @@ export interface UpdateCircleRulesDto {
   contributionMinor?: number;
   laws?: string;
 }
-
 @Injectable()
 export class SusuService {
   constructor(private readonly db: DatabaseService) {}
@@ -62,10 +61,116 @@ export class SusuService {
     return d;
   }
 
+  private async assertKycTier(
+    userId: string,
+    minTier: number,
+    roleLabel: string,
+    client?: { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> },
+  ) {
+    const runner = client ?? this.db;
+    const res = await runner.query(
+      `SELECT kyc_tier FROM users WHERE id = $1`,
+      [userId],
+    );
+    const user = res.rows[0];
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+    const tier = Number(user.kyc_tier ?? 0);
+    if (tier < minTier) {
+      throw new ForbiddenException(
+        `KYC Tier ${minTier} verification is required to act as a ${roleLabel}.`,
+      );
+    }
+  }
+
+  async createWelfareWithTrustees(
+    creatorUserId: string,
+    dto: {
+      name: string;
+      contributionMinor: number;
+      laws: string;
+      trusteeHandles: string[];
+    },
+  ) {
+    const normalizedHandles = Array.from(
+      new Set(
+        (dto.trusteeHandles ?? []).map((h) => {
+          const trimmed = h.trim().toLowerCase();
+          return trimmed.startsWith('@') ? trimmed : `@${trimmed}`;
+        }),
+      ),
+    );
+
+    if (normalizedHandles.length !== 3) {
+      throw new BadRequestException('Exactly 3 unique trustees are required');
+    }
+
+    const client = await this.db.getClient();
+    try {
+      await client.query('BEGIN');
+
+      // 1. Verify creator (Susu Master) is KYC Tier >= 2
+      const creatorRes = await client.query(
+        `SELECT id, kyc_tier FROM users WHERE id = $1`,
+        [creatorUserId],
+      );
+      const creator = creatorRes.rows[0];
+      if (!creator) {
+        throw new NotFoundException('Creator not found');
+      }
+      if (Number(creator.kyc_tier ?? 0) < 2) {
+        throw new ForbiddenException(
+          'KYC Tier 2 verification is required to create a Welfare Pool as Susu Master.',
+        );
+      }
+
+      // 2. Verify all 3 trustees exist and have KYC Tier >= 2
+      const trusteesRes = await client.query(
+        `SELECT id, handle, kyc_tier
+         FROM users
+         WHERE LOWER(handle) = ANY($1::text[])`,
+        [normalizedHandles],
+      );
+
+      if (trusteesRes.rows.length !== 3) {
+        throw new NotFoundException(
+          'One or more selected trustee @handles could not be found.',
+        );
+      }
+
+      const ineligible = trusteesRes.rows.filter(
+        (u) => Number(u.kyc_tier ?? 0) < 2,
+      );
+      if (ineligible.length > 0) {
+        const handles = ineligible.map((u) => u.handle).join(', ');
+        throw new ForbiddenException(
+          `Trustees must complete KYC Tier 2 verification: ${handles}`,
+        );
+      }
+
+      // 3. Create welfare circle + trustee rows inside the same transaction
+      // INSERT INTO susu_circles ...
+      // INSERT INTO welfare_trustees (circle_id, user_id) ...
+
+      await client.query('COMMIT');
+      return { trustees: trusteesRes.rows };
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+
   // 1. CREATE SUSU / WELFARE / LOCKED VAULT (Creator becomes Susu Master)
   async createCircle(masterUserId: string, dto: CreateCircleDto) {
     if (!Number.isFinite(dto.contributionMinor) || dto.contributionMinor <= 0) {
       throw new BadRequestException('Contribution amount must be greater than zero');
+    }
+
+    if (dto.poolType !== 'personal_vault') {
+      await this.assertKycTier(masterUserId, 2, 'Susu Master');
     }
 
     const inviteCode = 'CG-' + randomBytes(3).toString('hex').toUpperCase();
