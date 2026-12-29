@@ -32,4 +32,25 @@ export class AuthController {
     return this.authService.updateProfile(req.user.userId, body);
   }
 
+    @Post('forgot-password/request')
+  requestReset(@Body() body: { identifier: string }) {
+    return this.authService.requestPasswordReset(body.identifier);
+  }
+
+  @Post('forgot-password/confirm')
+  confirmReset(
+    @Body() body: { userId: string; otpCode: string; newPassword: string },
+  ) {
+    return this.authService.confirmPasswordReset(body);
+  }
+
+  @UseGuards(AuthGuard('jwt'))
+  @Patch('change-password')
+  changePassword(
+    @Req() req: any,
+    @Body() body: { currentPassword: string; newPassword: string },
+  ) {
+    return this.authService.changePassword(req.user.userId, body);
+  }
+
 }
